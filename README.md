@@ -13,6 +13,6 @@ Rust-written compability layer that runs decrypted Xbox Series X|S titles on Win
 ### Progress
 
 | Game | Progress |
-| :--- | :--- | :--- |
+| :---: | :---: | :---: |
 | Minecraft Preview (1.18.3064.0) | (nothing yet) |
 
