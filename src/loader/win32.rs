@@ -22,8 +22,21 @@ pub const LOAD_LIBRARY_SEARCH_USER_DIRS: u32 = 0x0000_0400;
 /// Value `TlsAlloc` returns on failure.
 pub const TLS_OUT_OF_INDEXES: u32 = 0xFFFF_FFFF;
 
+/// `SetUnhandledExceptionFilter` return values.
+pub const EXCEPTION_EXECUTE_HANDLER: i32 = 1;
+pub const EXCEPTION_CONTINUE_SEARCH: i32 = 0;
+
+/// Exception codes worth reporting in the crash log.
+pub const EXCEPTION_ACCESS_VIOLATION: u32 = 0xC000_0005;
+
 #[link(name = "kernel32")]
 extern "system" {
+    /// `AddVectoredExceptionHandler`: runs before any top-level filter, on
+    /// every thread; `FirstHandler = 0` appends to the chain.
+    pub fn AddVectoredExceptionHandler(
+        first_handler: u32,
+        handler: Option<unsafe extern "system" fn(*mut c_void) -> i32>,
+    ) -> *mut c_void;
     pub fn VirtualAlloc(
         lp_address: *mut c_void,
         dw_size: usize,

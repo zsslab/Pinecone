@@ -12,10 +12,15 @@
 //!    base when free, anywhere otherwise), copy headers and sections, apply base
 //!    relocations for whatever base was chosen.
 //! 3. [`imports`] — resolve imports against the host process and the game's own
-//!    folder (with recursive pre-loading of bundled console DLLs).
-//! 4. [`tls`] — [`tls::TlsState::attach`]: TLS index, per-thread storage, index
+//!    folder (with recursive pre-loading of bundled console DLLs). Every thunk,
+//!    resolved or not, is recorded in the report for the stages below.
+//! 4. [`manifest`] — serialize the import surface as machine-readable JSON
+//!    (per-thunk status + unimplemented bitmap); [`stubs`] — patch every
+//!    unresolved IAT slot to a logging trampoline that returns 0, so a missing
+//!    import logs instead of faulting the game at first call.
+//! 5. [`tls`] — [`tls::TlsState::attach`]: TLS index, per-thread storage, index
 //!    cell, and TLS callback execution (`DLL_THREAD_ATTACH`).
-//! 5. [`entry`] — [`entry::call_entry`]: invoke the entry point with conventional
+//! 6. [`entry`] — [`entry::call_entry`]: invoke the entry point with conventional
 //!    CRT semantics (retail titles are `IMAGE_SUBSYSTEM_WINDOWS_GUI`, not UEFI).
 //!
 //! Subsystem semantics (why "the correct subsystem entry" matters): retail GDK
@@ -33,15 +38,17 @@
 // stages). Keep them documented rather than deleting.
 #![allow(dead_code)]
 
+pub mod crashlog;
 pub mod entry;
 pub mod imports;
+pub mod manifest;
 pub mod map;
 pub mod pe;
+pub mod stubs;
 pub mod tls;
 pub mod win32;
 
 pub use map::MappedImage;
-pub use pe::{PeError, PeImage};
 
 // ---------------------------------------------------------------------------
 // Tests
@@ -193,7 +200,7 @@ mod tests {
     #[test]
     fn parses_synthetic_scarlett_pe() {
         let bytes = build_test_pe();
-        let img = PeImage::parse(&bytes).expect("parse");
+        let img = pe::PeImage::parse(&bytes).expect("parse");
         assert_eq!(img.file_header.machine, MACHINE_AMD64);
         assert_eq!(img.sections.len(), 3);
         assert_eq!(img.sections[0].name, ".text");
@@ -211,7 +218,7 @@ mod tests {
     #[test]
     fn maps_and_applies_relocations() {
         let bytes = build_test_pe();
-        let img = PeImage::parse(&bytes).expect("parse");
+        let img = pe::PeImage::parse(&bytes).expect("parse");
         let mapped = img.map().expect("map");
         // Whatever base we got, the DIR64 fixup must have been applied: the qword
         // at RVA 0x10100 originally held preferred_base + 0x100 and must now hold
@@ -232,15 +239,15 @@ mod tests {
     #[test]
     fn rejects_non_pe() {
         assert!(matches!(
-            PeImage::parse(b"not a pe image at all................"),
-            Err(PeError::Malformed(_))
+            pe::PeImage::parse(b"not a pe image at all................"),
+            Err(pe::PeError::Malformed(_))
         ));
     }
 
     #[test]
     fn tls_attach_runs_callback_and_writes_index() {
         let bytes = build_test_pe();
-        let img = PeImage::parse(&bytes).expect("parse");
+        let img = pe::PeImage::parse(&bytes).expect("parse");
         let mapped = img.map().expect("map");
         let tls_dir = img.tls.as_ref().expect("tls").clone();
 
@@ -276,11 +283,94 @@ mod tests {
     #[test]
     fn entry_stub_returns_its_value() {
         let bytes = build_test_pe();
-        let img = PeImage::parse(&bytes).expect("parse");
+        let img = pe::PeImage::parse(&bytes).expect("parse");
         let mapped = img.map().expect("map");
         // SAFETY: the entry stub is `mov eax, 42; ret`.
         let code = unsafe { entry::call_entry(&mapped) }.expect("call_entry");
         assert_eq!(code, 42);
+        mapped.unmap();
+    }
+
+    #[test]
+    fn stub_table_patches_iat_and_returns_zero() {
+        use super::imports::{ImportReport, ThunkRecord, ThunkStatus};
+        use super::stubs::StubTable;
+
+        let bytes = build_test_pe();
+        let img = pe::PeImage::parse(&bytes).expect("parse");
+        let mapped = img.map().expect("map");
+        let mut report = ImportReport::default();
+        report.modules_missing.push("test.dll".to_owned());
+        report.thunks.push(ThunkRecord {
+            dll: "test.dll".to_owned(),
+            name: "TestFunc".to_owned(),
+            iat_rva: 0x2000, // inside .text's virtual range; unused by the stub
+            status: ThunkStatus::DllMissing,
+        });
+
+        let table = StubTable::install(&report, &mapped)
+            .expect("install")
+            .expect("a stub for the one unimplemented thunk");
+        assert_eq!(table.count(), 1);
+        // The IAT slot now points at the generated trampoline, not NULL.
+        let slot = unsafe { *((mapped.base as usize + 0x2000) as *const u64) };
+        assert_ne!(slot, 0);
+        // SAFETY: the slot holds the generated stub: log, `xor eax,eax`, `ret`.
+        // It takes no meaningful arguments and must return 0. (The stub also
+        // realigns rsp around its internal call — a misaligned rsp faults
+        // inside the Rust log function.) Calling the transmuted pointer is
+        // itself a safe fn-pointer call.
+        let f: extern "system" fn() -> i64 = unsafe { std::mem::transmute(slot) };
+        assert_eq!(f(), 0);
+        drop(table); // frees the stub region
+        mapped.unmap();
+    }
+
+    #[test]
+    fn manifest_bitmap_and_json() {
+        use super::imports::{ImportReport, ThunkRecord, ThunkStatus};
+        use super::manifest;
+
+        let bytes = build_test_pe();
+        let img = pe::PeImage::parse(&bytes).expect("parse");
+        let mapped = img.map().expect("map");
+        let rec = |dll: &str, name: &str, rva: u32, status: ThunkStatus| ThunkRecord {
+            dll: dll.to_owned(),
+            name: name.to_owned(),
+            iat_rva: rva,
+            status,
+        };
+        let mut report = ImportReport::default();
+        report.modules_loaded.push("a.dll".to_owned());
+        report.modules_missing.push("b.dll".to_owned());
+        report.thunks.push(rec("a.dll", "Good", 0x2000, ThunkStatus::Implemented));
+        report.thunks.push(rec("a.dll", "Bad", 0x2008, ThunkStatus::FunctionMissing));
+        report.thunks.push(rec("b.dll", "Gone1", 0x2010, ThunkStatus::DllMissing));
+        report.thunks.push(rec("b.dll", "Gone2", 0x2018, ThunkStatus::DllMissing));
+
+        // Bits 1, 2, 3 set (thunk 0 implemented), LSB first: 0b0000_1110.
+        assert_eq!(manifest::build_bitmap(&report), vec![0x0E]);
+
+        let json = manifest::build_json(std::path::Path::new("test.exe"), &mapped, &report);
+        assert!(json.starts_with('{'));
+        assert!(json.contains("\"hex\": \"0e\""), "bitmap hex missing");
+        assert!(json.contains("\"thunks\": 4"));
+        assert!(json.contains("\"implemented\": 1"));
+        assert!(json.contains("\"unimplemented\": 3"));
+        assert!(json.contains("\"status\": \"host\""));
+        assert!(json.contains("\"status\": \"missing\""));
+        assert!(json.contains("\"iatRva\": \"0x2008\""));
+        assert!(json.contains("\"name\": \"Gone2\""));
+
+        // The human table lists exactly the unimplemented thunks, grouped.
+        let table = manifest::unimplemented_table(&report);
+        assert!(table.contains("Unimplemented imports (3):"));
+        assert!(table.contains("  a.dll:"));
+        assert!(table.contains("Bad"));
+        assert!(table.contains("Gone2"));
+        assert!(table.contains("function missing"));
+        assert!(table.contains("dll missing"));
+        assert!(!table.contains("Good"), "implemented thunk must not be listed");
         mapped.unmap();
     }
 }

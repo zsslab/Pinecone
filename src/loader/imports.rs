@@ -25,6 +25,56 @@ pub struct ImportReport {
     pub functions_resolved: usize,
     /// Individual functions that could not be resolved: (dll, name or `#ordinal`).
     pub functions_missing: Vec<(String, String)>,
+    /// Every import thunk in import-table order, resolved or not. This is the
+    /// complete surface the manifest and the stub table are built from: one
+    /// record per thunk, bit `i` of the unimplemented bitmap is
+    /// `!thunks[i].implemented`.
+    pub thunks: Vec<ThunkRecord>,
+}
+
+/// Resolution status of a single import thunk.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ThunkStatus {
+    /// Resolved against a loaded module; the mapped IAT slot was patched.
+    Implemented,
+    /// The whole DLL could not be loaded; every one of its thunks is stubbed.
+    DllMissing,
+    /// The DLL loaded but this function does not exist (or the IAT slot could
+    /// not be patched); this thunk alone is stubbed.
+    FunctionMissing,
+}
+
+impl ThunkStatus {
+    /// `true` when the game may call through this thunk without a stub.
+    pub fn implemented(self) -> bool {
+        self == ThunkStatus::Implemented
+    }
+}
+
+/// One entry of the import surface, in import-table order.
+#[derive(Debug, Clone)]
+pub struct ThunkRecord {
+    /// Importing DLL name, exactly as spelled in the import table.
+    pub dll: String,
+    /// Function name, or `#ordinal` for ordinal imports.
+    pub name: String,
+    /// RVA of the 8-byte IAT slot inside the mapped image.
+    pub iat_rva: u32,
+    pub status: ThunkStatus,
+}
+
+/// Reads a thunk's label (`Name` or `#ordinal`) from an INT entry value.
+///
+/// Named entries point at a 2-byte Hint field followed by the ASCII name; the
+/// hint is skipped. Returns `None` when the entry's RVA is outside the image.
+fn thunk_label(bytes: &[u8], entry: u64) -> Option<String> {
+    if entry & IMAGE_ORDINAL_FLAG64 != 0 {
+        return Some(format!("#{}", entry & 0xFFFF));
+    }
+    let hint_off = pe::rva_to_offset_or_err(bytes, entry as usize).ok()? + 2;
+    let rest = bytes.get(hint_off..)?;
+    let end = rest.iter().position(|&c| c == 0).unwrap_or(rest.len());
+    Some(String::from_utf8_lossy(&rest[..end]).into_owned())
 }
 
 impl<'a> PeImage<'a> {
@@ -85,6 +135,44 @@ impl<'a> PeImage<'a> {
             }
             if hmod.is_null() {
                 report.modules_missing.push(module.name.clone());
+                // The DLL is gone, but its thunk table is still in *our* image:
+                // walk it so the manifest and the stub table cover every slot
+                // the game might call, not just the DLLs we could load.
+                if module.original_first_thunk != 0 {
+                    if let Ok(int_off) = pe::rva_to_offset_or_err(
+                        self.bytes,
+                        module.original_first_thunk as usize,
+                    ) {
+                        let mut p = int_off;
+                        let mut k = 0u32;
+                        loop {
+                            match pe::u64_at(self.bytes, p) {
+                                Ok(0) | Err(_) => break,
+                                Ok(entry) => {
+                                    let label = thunk_label(self.bytes, entry)
+                                        .unwrap_or_else(|| {
+                                            format!("#{}", entry & 0xFFFF)
+                                        });
+                                    report.thunks.push(ThunkRecord {
+                                        dll: module.name.clone(),
+                                        name: label,
+                                        iat_rva: module.first_thunk + k * 8,
+                                        status: ThunkStatus::DllMissing,
+                                    });
+                                    report.functions_missing.push((
+                                        module.name.clone(),
+                                        report.thunks.last().unwrap().name.clone(),
+                                    ));
+                                    p += 8;
+                                    k += 1;
+                                    if k >= 65535 {
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
                 continue;
             }
             if from_bundle {
@@ -98,6 +186,7 @@ impl<'a> PeImage<'a> {
             let int_off =
                 pe::rva_to_offset_or_err(self.bytes, module.original_first_thunk as usize)?;
             let mut p = int_off;
+            let mut k = 0u32;
             loop {
                 let entry = match pe::u64_at(self.bytes, p) {
                     Ok(v) => v,
@@ -106,46 +195,49 @@ impl<'a> PeImage<'a> {
                 if entry == 0 {
                     break;
                 }
-                let (proc, label) = if entry & IMAGE_ORDINAL_FLAG64 != 0 {
-                    let ordinal = (entry & 0xFFFF) as usize;
-                    (
-                        // MAKEINTRESOURCEA: ordinal in the low word.
-                        unsafe { win32::GetProcAddress(hmod, ordinal as *const i8) },
-                        format!("#{ordinal}"),
-                    )
+                if k >= 65535 {
+                    break;
+                }
+                let label = thunk_label(self.bytes, entry)
+                    .unwrap_or_else(|| format!("#{}", entry & 0xFFFF));
+                // CString: GetProcAddress needs a NUL-terminated name; a Rust
+                // String's buffer is not guaranteed to be. Ordinal imports pass
+                // the ordinal itself as MAKEINTRESOURCEA.
+                let proc = if entry & IMAGE_ORDINAL_FLAG64 != 0 {
+                    unsafe { win32::GetProcAddress(hmod, (entry & 0xFFFF) as *const i8) }
                 } else {
-                    let hint_off = match pe::rva_to_offset_or_err(self.bytes, entry as usize) {
-                        Ok(o) => o + 2, // skip the Hint field
-                        Err(_) => {
-                            p += 8;
-                            continue;
-                        }
-                    };
-                    let rest = &self.bytes[hint_off..];
-                    let end = rest.iter().position(|&c| c == 0).unwrap_or(rest.len());
-                    let fname = String::from_utf8_lossy(&rest[..end]).into_owned();
-                    let label = fname.clone();
-                    // CString: GetProcAddress needs a NUL-terminated name; a Rust
-                    // String's buffer is not guaranteed to be.
-                    let fname_c = std::ffi::CString::new(fname).ok();
-                    let proc = match &fname_c {
-                        Some(c) => unsafe { win32::GetProcAddress(hmod, c.as_ptr()) },
-                        None => std::ptr::null_mut(),
-                    };
-                    (proc, label)
+                    match std::ffi::CString::new(label.as_str()) {
+                        Ok(c) => unsafe { win32::GetProcAddress(hmod, c.as_ptr()) },
+                        Err(_) => std::ptr::null_mut(),
+                    }
                 };
-                if !proc.is_null() {
-                    let iat = mapped.base as usize + module.first_thunk as usize;
+                let iat_rva = module.first_thunk + k * 8;
+                let status = if !proc.is_null() {
+                    let iat = mapped.base as usize + iat_rva as usize;
                     if iat + 8 <= mapped.base as usize + mapped.size {
                         unsafe { *(iat as *mut u64) = proc as u64 };
                         report.functions_resolved += 1;
+                        ThunkStatus::Implemented
+                    } else {
+                        // IAT slot outside the mapped image: nothing to patch.
+                        ThunkStatus::FunctionMissing
                     }
                 } else {
+                    ThunkStatus::FunctionMissing
+                };
+                if !status.implemented() {
                     report
                         .functions_missing
-                        .push((module.name.clone(), label));
+                        .push((module.name.clone(), label.clone()));
                 }
+                report.thunks.push(ThunkRecord {
+                    dll: module.name.clone(),
+                    name: label,
+                    iat_rva,
+                    status,
+                });
                 p += 8;
+                k += 1;
             }
         }
         Ok(report)

@@ -4,6 +4,7 @@
 //!
 //!   pinecone inspect-config <path> [--json]
 //!   pinecone map <exe> [--json] [--resolve]
+//!   pinecone manifest <exe> [--out <path>] [--bitmap <path>]
 //!   pinecone run <exe>
 //!
 //! `<path>` is either a `MicrosoftGame.config` file or a title folder to search
@@ -36,6 +37,7 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
     match args.first().map(String::as_str) {
         Some("inspect-config") => inspect_config(&args[1..]),
         Some("map") => map_exe(&args[1..]),
+        Some("manifest") => manifest_exe(&args[1..]),
         Some("run") => run_exe(&args[1..]),
         Some("help") | None => {
             println!(
@@ -43,6 +45,7 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
                  usage:\n  \
                  pinecone inspect-config <path> [--json]\n  \
                  pinecone map <exe> [--json] [--resolve]\n  \
+                 pinecone manifest <exe> [--out <path>] [--bitmap <path>]\n  \
                  pinecone run <exe>\n\
                  \n  \
                  inspect-config: parse a title's MicrosoftGame.config and print its\n  \
@@ -53,10 +56,19 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
                  entry point. With --resolve, also resolve imports against the host\n  \
                  process (loads DLLs; GDK-only DLLs will be reported missing).\n  \
                  \n  \
-                 run: map, resolve imports, attach TLS (running the image's TLS\n  \
-                 callbacks with DLL_THREAD_ATTACH), then invoke the entry point with\n  \
-                 conventional CRT semantics. Executes game code — expect crashes\n  \
-                 until the console shims (xbthunk/xpal/XCRDAPI) exist."
+                 manifest: map + resolve imports (loads DLLs), then emit the\n  \
+                 machine-readable import manifest: JSON with per-thunk status and\n  \
+                 an unimplemented bitmap (goes to stdout unless --out <path>);\n  \
+                 --bitmap <path> also writes the raw bitmap bytes.\n  \
+                 \n  \
+                 run: map, resolve imports, stub every unresolved import (prints\n  \
+                 the full unimplemented-import table, logs on first call, returns\n  \
+                 0 — no fault at the GDK wall), attach TLS (running the image's\n  \
+                 TLS callbacks with DLL_THREAD_ATTACH), then invoke the entry\n  \
+                 point with conventional CRT semantics. Executes game code —\n  \
+                 expect stalls until the console shims (xbthunk/xpal/XCRDAPI)\n  \
+                 exist. Exit code: 1 when the run had stubbed imports, the\n  \
+                 exception code if the game faults, 0 only on a clean run."
             );
             Ok(ExitCode::SUCCESS)
         }
@@ -170,12 +182,80 @@ fn map_exe(args: &[String]) -> Result<ExitCode, String> {
     Ok(ExitCode::SUCCESS)
 }
 
-/// `pinecone run <exe>` — the full pipeline: map, resolve imports, attach TLS
-/// (TLS callbacks run with DLL_THREAD_ATTACH), invoke the entry point.
+/// Value of `--flag <value>` in `args`, if present.
+fn flag_value<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
+    args.iter()
+        .position(|a| a == flag)
+        .and_then(|i| args.get(i + 1))
+        .map(String::as_str)
+}
+
+/// `pinecone manifest <exe> [--out <path>] [--bitmap <path>]` — map the image,
+/// resolve its imports (this loads DLLs), and emit the machine-readable import
+/// manifest: JSON with per-thunk status plus an unimplemented bitmap.
 ///
-/// This executes game code. Expect crashes until the console shims exist:
-/// imports from unbundled console DLLs (the xmem chain) resolve to nothing, and
-/// the first call through those IAT slots is fatal.
+/// The JSON goes to stdout unless `--out` names a file; `--bitmap` additionally
+/// writes the raw bitmap bytes (one bit per thunk, LSB first, set =
+/// unimplemented). Nothing is executed — this is a reporting command, but it
+/// does load the DLLs it can find, like `map --resolve`.
+fn manifest_exe(args: &[String]) -> Result<ExitCode, String> {
+    let path = args
+        .iter()
+        .find(|a| !a.starts_with("--"))
+        .ok_or("manifest: missing <exe>")?;
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        if a.starts_with("--") {
+            match a.as_str() {
+                "--out" | "--bitmap" => {
+                    it.next()
+                        .ok_or_else(|| format!("manifest: {a} needs a path"))?;
+                }
+                other => return Err(format!("manifest: unknown option '{other}'")),
+            }
+        }
+    }
+
+    let bytes = std::fs::read(path).map_err(|e| format!("{path}: {e}"))?;
+    let img = loader::pe::PeImage::parse(&bytes).map_err(|e| format!("{path}: {e}"))?;
+    for w in img.check_scarlett() {
+        eprintln!("warning: {w}");
+    }
+    let mapped = img.map().map_err(|e| format!("mapping failed: {e}"))?;
+    let game_dir = std::path::Path::new(path).parent();
+    let report = img
+        .resolve_imports(&mapped, game_dir)
+        .map_err(|e| format!("import resolution: {e}"))?;
+
+    let json = loader::manifest::build_json(std::path::Path::new(path), &mapped, &report);
+    let bitmap = loader::manifest::build_bitmap(&report);
+    loader::manifest::write(
+        &json,
+        &bitmap,
+        flag_value(args, "--out").map(std::path::Path::new),
+        flag_value(args, "--bitmap").map(std::path::Path::new),
+    )?;
+    // Every unimplemented thunk is exactly one entry of functions_missing.
+    let implemented = report.functions_resolved;
+    eprintln!(
+        "manifest: {} thunk(s), {} implemented, {} unimplemented (bitmap: {} byte(s))",
+        report.thunks.len(),
+        implemented,
+        report.thunks.len() - implemented,
+        bitmap.len()
+    );
+    // `mapped` drops here; the manifest is a report, nothing was executed.
+    Ok(ExitCode::SUCCESS)
+}
+
+/// `pinecone run <exe>` — the full pipeline: map, resolve imports, stub the
+/// unresolved ones, attach TLS (TLS callbacks run with DLL_THREAD_ATTACH),
+/// invoke the entry point.
+///
+/// This executes game code. Unresolved imports (unbundled console DLLs — the
+/// xmem chain) are patched to logging stubs that return 0, so a missing import
+/// announces itself instead of faulting; the game will still stall or die later
+/// where a stub's return value is not good enough, until real shims exist.
 fn run_exe(args: &[String]) -> Result<ExitCode, String> {
     let path = args
         .iter()
@@ -209,10 +289,32 @@ fn run_exe(args: &[String]) -> Result<ExitCode, String> {
     );
     if !report.modules_missing.is_empty() {
         println!(
-            "Missing DLLs:   {} — the entry point will fault on first use",
+            "Missing DLLs:   {} — calls through them are stubbed",
             report.modules_missing.join(", ")
         );
     }
+
+    // Stub every unresolved IAT slot: a missing import logs once and returns 0
+    // instead of faulting the game at the first call. The table must outlive
+    // the entry point (the game may call through the IAT at any time).
+    let stubs = loader::stubs::StubTable::install(&report, &mapped)
+        .map_err(|e| format!("stub install: {e}"))?;
+    if let Some(t) = &stubs {
+        println!(
+            "Stubs:          {} unimplemented import(s) — logged on first call, return 0",
+            t.count()
+        );
+        // The full table, up front: everything the run will answer with a stub
+        // is listed before any game code executes (stdout is line-buffered, so
+        // the table survives even if the game faults moments later).
+        print!("{}", loader::manifest::unimplemented_table(&report));
+        use std::io::Write;
+        let _ = std::io::stdout().flush();
+    }
+
+    // Diagnose faults instead of dying silently: print the exception code and
+    // faulting address before the process goes down.
+    loader::crashlog::install();
 
     // SAFETY: from here on we execute game code.
     let tls = unsafe {
@@ -228,6 +330,10 @@ fn run_exe(args: &[String]) -> Result<ExitCode, String> {
         None => println!("TLS:            none"),
     }
 
+    println!(
+        "Entry:          invoking RVA {:#x}",
+        img.optional_header.address_of_entry_point
+    );
     let code = unsafe {
         loader::entry::call_entry(&mapped).map_err(|e| format!("entry invocation: {e}"))?
     };
@@ -237,6 +343,17 @@ fn run_exe(args: &[String]) -> Result<ExitCode, String> {
     // SAFETY: detach runs the callbacks' DLL_THREAD_DETACH path, then frees.
     if let Some(mut state) = tls {
         unsafe { state.detach(&mapped) };
+    }
+    // Phase-1 contract: a run that had to stub imports did not succeed, even
+    // if the entry point returned cleanly. (If the game faults instead, the
+    // process dies with the exception code — also non-zero — after the VEH
+    // breadcrumb.)
+    if stubs.is_some() {
+        eprintln!(
+            "pinecone: run incomplete — {} unimplemented import(s) stubbed (table above)",
+            report.thunks.len() - report.functions_resolved
+        );
+        return Ok(ExitCode::from(1));
     }
     Ok(ExitCode::SUCCESS)
 }
